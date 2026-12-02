@@ -27,8 +27,8 @@
 
 #define BTDATA_SIZE 20
 #define PI_VAL 3.1415926535f
-#define RPM_LIMITE 2000
-#define TOTAL_TELAS 8
+#define RISCO_LIMITE 60.0f
+#define TOTAL_TELAS 9
 
 // Struct de telemetria para envio via Queue
 typedef struct {
@@ -40,11 +40,13 @@ typedef struct {
     float bat;
     float tps;
     float o2;
+    float risco_fuzzy;
     bool alerta;
 } DadosECU_t;
 
 // Handles do FreeRTOS e variáveis globais
 QueueHandle_t xQueueECU;
+QueueHandle_t xQueueDisplay;
 volatile uint8_t tela_atual = 0;
 volatile uint32_t ultimo_clique = 0;
 volatile uint32_t audio_idx = 0;
@@ -177,7 +179,68 @@ int dlcCommand(uint8_t cmd, uint8_t num, uint8_t loc, uint8_t len, uint8_t *data
     return 1;
 }
 
-// --- Task 1: Leitura da ECU e Controle de Alerta ---
+// --- Motor de Lógica Fuzzy (Sugeno) ---
+static float fuzzy_min(float a, float b) { return (a < b) ? a : b; }
+static float fuzzy_max(float a, float b) { return (a > b) ? a : b; }
+
+static float trap_esq(float x, float a, float b) {
+    if (x <= a) return 1.0f;
+    if (x >= b) return 0.0f;
+    return (b - x) / (b - a);
+}
+
+static float trap_dir(float x, float a, float b) {
+    if (x <= a) return 0.0f;
+    if (x >= b) return 1.0f;
+    return (x - a) / (b - a);
+}
+
+static float tri(float x, float a, float b, float c) {
+    if (x <= a || x >= c) return 0.0f;
+    if (x <= b) return (x - a) / (b - a);
+    return (c - x) / (c - b);
+}
+
+// Inferência Fuzzy: (RPM, ECT em K, TPS em %) -> Índice de Risco (0 a 100%)
+float calcular_risco_fuzzy(uint32_t rpm_u, float ect_k, float tps) {
+    float rpm = (float)rpm_u;
+
+    // 1. Fuzzificação das entradas
+    float rpm_baixo = trap_esq(rpm, 1200.0f, 2000.0f);
+    float rpm_medio = tri(rpm, 1200.0f, 2000.0f, 3000.0f);
+    float rpm_alto  = trap_dir(rpm, 2000.0f, 3000.0f);
+
+    float ect_frio   = trap_esq(ect_k, 323.15f, 343.15f);      // < 343,15 K
+    float ect_ideal  = tri(ect_k, 333.15f, 358.15f, 378.15f);  // ~358 K
+    float ect_quente = trap_dir(ect_k, 373.15f, 383.15f);      // > 373,15 K
+
+    float tps_baixo = trap_esq(tps, 25.0f, 55.0f);
+    float tps_alto  = trap_dir(tps, 40.0f, 75.0f);
+
+    // 2. Avaliação das Regras
+    float r_baixo = fuzzy_max(
+        fuzzy_min(ect_ideal, rpm_baixo),
+        fuzzy_min(ect_frio, rpm_baixo)
+    );
+
+    float r_medio = fuzzy_max(
+        fuzzy_min(ect_ideal, rpm_medio),
+        fuzzy_min(rpm_alto, tps_baixo)
+    );
+
+    float r_alto = ect_quente; // Superaquecimento = risco alto imediato
+    r_alto = fuzzy_max(r_alto, fuzzy_min(ect_frio, rpm_medio));
+    r_alto = fuzzy_max(r_alto, fuzzy_min(ect_frio, rpm_alto));
+    r_alto = fuzzy_max(r_alto, fuzzy_min(rpm_alto, tps_alto));
+
+    // 3. Defuzzificação (Média Ponderada / Sugeno)
+    float soma_pesos = r_baixo + r_medio + r_alto;
+    if (soma_pesos == 0.0f) return 0.0f;
+
+    return (r_baixo * 15.0f + r_medio * 55.0f + r_alto * 95.0f) / soma_pesos;
+}
+
+// --- Task 1: Leitura da ECU ---
 void vTaskECU(void *pvParameters) {
     vTaskDelay(pdMS_TO_TICKS(2000));
     dlcInit();
@@ -194,10 +257,6 @@ void vTaskECU(void *pvParameters) {
                 if (rpmBruto != 0 && rpmBruto != 65535) dados.rpm = 1875000UL / rpmBruto;
             }
         }
-
-        dados.alerta = (dados.rpm > RPM_LIMITE);
-        tocar_audio = dados.alerta;
-        gpio_put(LED_PIN, dados.alerta ? 1 : 0);
 
         if (dlcCommand(0x20, 0x05, 0x02, 0x01, dlcdata)) dados.vel = dlcdata[2];
 
@@ -219,7 +278,24 @@ void vTaskECU(void *pvParameters) {
     }
 }
 
-// --- Task 2: Atualização do LCD e Saída Serial ---
+// --- Task 2: Processamento de IA (Lógica Fuzzy) e Controle de Alerta ---
+void vTaskIA(void *pvParameters) {
+    DadosECU_t dados;
+
+    while (1) {
+        if (xQueueReceive(xQueueECU, &dados, portMAX_DELAY) == pdTRUE) {
+            dados.risco_fuzzy = calcular_risco_fuzzy(dados.rpm, dados.ect, dados.tps);
+            dados.alerta = (dados.risco_fuzzy >= RISCO_LIMITE);
+
+            tocar_audio = dados.alerta;
+            gpio_put(LED_PIN, dados.alerta ? 1 : 0);
+
+            xQueueOverwrite(xQueueDisplay, &dados);
+        }
+    }
+}
+
+// --- Task 3: Atualização do LCD e Saída Serial ---
 void vTaskDisplay(void *pvParameters) {
     DadosECU_t dados = {0};
     char buffer_lcd[17];
@@ -230,7 +306,7 @@ void vTaskDisplay(void *pvParameters) {
     lcd_print("Iniciando ECU...");
 
     while (1) {
-        bool novos_dados = (xQueueReceive(xQueueECU, &dados, pdMS_TO_TICKS(50)) == pdTRUE);
+        bool novos_dados = (xQueueReceive(xQueueDisplay, &dados, pdMS_TO_TICKS(50)) == pdTRUE);
         uint8_t tela = tela_atual;
 
         if (novos_dados || tela != ultima_tela) {
@@ -245,16 +321,17 @@ void vTaskDisplay(void *pvParameters) {
                 case 5: snprintf(buffer_lcd, sizeof(buffer_lcd), "Bat: %.2f V     ", dados.bat); break;
                 case 6: snprintf(buffer_lcd, sizeof(buffer_lcd), "TPS: %.1f %%     ", dados.tps); break;
                 case 7: snprintf(buffer_lcd, sizeof(buffer_lcd), "O2:  %.2f V     ", dados.o2); break;
+                case 8: snprintf(buffer_lcd, sizeof(buffer_lcd), "IA Risco: %3.0f%%  ", dados.risco_fuzzy); break;
             }
 
             lcd_set_cursor(0, 0);
             lcd_print(buffer_lcd);
             lcd_set_cursor(1, 0);
-            lcd_print(dados.alerta ? "ALERTA >2000 RPM" : "                ");
+            lcd_print(dados.alerta ? "ALERTA IA: RISCO" : "                ");
 
             if (novos_dados) {
-                printf("RPM:%lu | Vel:%.2f m/s | ECT:%.2f K | MAP:%.2f Pa | Avanco:%.2f rad | Bat:%.2f V | TPS:%.2f %% | O2:%.2f V\n",
-                        dados.rpm, dados.vel / 3.6f, dados.ect, dados.map, dados.avanco, dados.bat, dados.tps, dados.o2);
+                printf("RPM:%lu | Vel:%.2f m/s | ECT:%.2f K | MAP:%.2f Pa | Avanco:%.2f rad | Bat:%.2f V | TPS:%.2f %% | O2:%.2f V | Risco:%.1f %%\n",
+                        dados.rpm, dados.vel / 3.6f, dados.ect, dados.map, dados.avanco, dados.bat, dados.tps, dados.o2, dados.risco_fuzzy);
             }
         }
     }
@@ -299,11 +376,13 @@ int main() {
     static struct repeating_timer timer;
     add_repeating_timer_us(-125, repeating_timer_callback, NULL, &timer);
 
-    // Criação da Queue (tamanho 1 para xQueueOverwrite)
+    // Criação das Queues (tamanho 1 para xQueueOverwrite)
     xQueueECU = xQueueCreate(1, sizeof(DadosECU_t));
+    xQueueDisplay = xQueueCreate(1, sizeof(DadosECU_t));
 
     // Criação das Tasks
     xTaskCreate(vTaskECU, "ECU_Task", 1024, NULL, 2, NULL);
+    xTaskCreate(vTaskIA, "IA_Fuzzy_Task", 1024, NULL, 2, NULL);
     xTaskCreate(vTaskDisplay, "Display_Task", 1024, NULL, 1, NULL);
 
     // Inicia o escalonador do FreeRTOS
